@@ -51,6 +51,8 @@ def main() -> int:
 
     here = Path(__file__).resolve().parent
     patch_file = here / "llamacpp_wiring.patch"
+    # Cumulative patches applied after the main wiring patch, oldest first.
+    extra_patches = [here / "llamacpp_1m_inline_bias.patch"]
     # Copied into ggml/src/ggml-cuda/ (the ggml-hip backend globs ../ggml-cuda/*.cu, so the
     # same files build for ROCm). oasiskv_gpu_compat.cuh is required by both .cu files.
     cuda_files = [
@@ -70,7 +72,7 @@ def main() -> int:
         (Path("ggml") / "src" / "ggml-metal", metal_files),
     ]
 
-    for p in [patch_file, *cuda_files, *metal_files]:
+    for p in [patch_file, *extra_patches, *cuda_files, *metal_files]:
         if not p.is_file():
             print(f"error: missing required file: {p}", file=sys.stderr)
             return 1
@@ -93,7 +95,10 @@ def main() -> int:
 
     # Check whether the patch is already applied
     rev_check = run(["git", "apply", "--reverse", "--check", str(patch_file)], cwd=repo, check=False)
-    if rev_check.returncode == 0:
+    def is_applied(p: Path) -> bool:
+        return run(["git", "apply", "--reverse", "--check", str(p)], cwd=repo, check=False).returncode == 0
+
+    if rev_check.returncode == 0 and all(is_applied(p) for p in extra_patches):
         print("Patch is already applied to this checkout.")
         if not args.check_only:
             copy_cores(repo, copies, verb="Synced")
@@ -110,6 +115,18 @@ def main() -> int:
         return 0
 
     run(["git", "apply", str(patch_file)], cwd=repo)
+
+    # Cumulative patches: each applies on top of the one before it.
+    for extra in extra_patches:
+        if is_applied(extra):
+            continue
+        res = run(["git", "apply", str(extra)], cwd=repo, check=False)
+        if res.returncode != 0:
+            print(f"error: {extra.name} does not apply cleanly:", file=sys.stderr)
+            print(res.stderr, file=sys.stderr)
+            return 1
+        print(f"Applied {extra.name}.")
+
     copy_cores(repo, copies, verb="Copied")
 
     print(f"Applied {patch_file.name} and copied the OasisKV CUDA/HIP and Metal cores into {repo}.")
