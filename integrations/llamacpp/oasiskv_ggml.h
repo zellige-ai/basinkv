@@ -183,6 +183,8 @@ struct OasisGgmlConfig {
     bool    enable_mask    = true;    // Maintain FP16 [W*B, mask_n_q_pad, mask_heads, 1] attention mask
     int32_t mask_n_q_pad   = 1;       // Mask ne[1] rows (1 for single-token decode — avoids 64x padding waste)
     int32_t n_relative_extent = 0;    // Optional indexed relative-position bias extent (e.g. 1024 for Inkling 2; 0 = disabled)
+    int64_t max_host_ram_mb = 0;      // Optional host pinned KV budget cap in MiB (0 = auto /proc/meminfo guard)
+    bool    disable_uva    = false;   // Force non-UVA staged H2D fallback (equivalent to OASISKV_DISABLE_UVA=1)
 
     // Optional 2-group head-aware W_h (local-only ring skip):
     // - `layer_retrieval_head_masks`: empty => ~0ULL (all KV heads retrieval, 100% default behavior, shared ne[2]=1 mask).
@@ -544,6 +546,18 @@ public:
         OasisGgmlLayout input_layout,
         void* dst_k_dev,
         void* dst_v_dev,
+        cudaStream_t main_stream = nullptr,
+        OasisGgmlLayout output_layout = OasisGgmlLayout::GGML_HND
+    );
+
+    // Export contiguous token range `[first .. first + n_tokens)` for `layer` as F16 NHD
+    // `[n_tokens, H_kv, D]` into host buffers `dst_k_host` and `dst_v_host`.
+    OasisGgmlStatus export_range_f16_nhd(
+        int32_t layer,
+        int32_t first,
+        int32_t n_tokens,
+        void* dst_k_host,
+        void* dst_v_host,
         cudaStream_t main_stream = nullptr
     );
 
