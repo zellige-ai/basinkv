@@ -264,6 +264,50 @@ class OasisKVSnapshot:
             return self
         new_swa: dict[str, torch.Tensor] | None = None
         new_meta: dict[str, Any] | None = None
+        compact_start = 0
+        if isinstance(self.resident_meta, dict) and "swa_compact_start_block" in self.resident_meta:
+            compact_start = int(self.resident_meta["swa_compact_start_block"])
+            if compact_start < 0 or compact_start >= self.n_blocks:
+                raise ValueError(
+                    f"slice_blocks: invalid swa_compact_start_block={compact_start} for n_blocks={self.n_blocks}"
+                )
+        if compact_start > 0:
+            if n_blocks <= compact_start:
+                raise ValueError(
+                    f"slice_blocks: target n_blocks ({n_blocks}) <= compact SWA start block "
+                    f"({compact_start}); required tail was evicted before save"
+                )
+            sw = self.config_sig.get("sliding_window")
+            if sw is not None and int(sw) > 0:
+                extra_ret = int(self.config_sig.get("extra_retained_tokens", 0) or 0)
+                win_blks = (int(sw) + extra_ret + block_size - 1) // block_size
+                req_live_start = max(0, n_blocks - win_blks)
+                if compact_start > req_live_start:
+                    raise ValueError(
+                        f"slice_blocks: compact SWA snapshot starts at block {compact_start}, which is past "
+                        f"required live window start block {req_live_start} for n_blocks={n_blocks}"
+                    )
+            else:
+                req_live_start = compact_start
+            phys_lo = req_live_start - compact_start
+            phys_hi = n_blocks - compact_start
+            orig_meta = dict(self.resident_meta or {})
+            if "valid_block_mask" in orig_meta and isinstance(orig_meta["valid_block_mask"], list):
+                orig_mask = orig_meta["valid_block_mask"]
+                if len(orig_mask) < n_blocks or not all(bool(x) for x in orig_mask[req_live_start:n_blocks]):
+                    raise ValueError(
+                        f"slice_blocks: compact SWA snapshot has evicted blocks inside [{req_live_start}, {n_blocks})"
+                    )
+                orig_meta["valid_block_mask"] = [False] * req_live_start + [
+                    bool(x) for x in orig_mask[req_live_start:n_blocks]
+                ]
+            orig_meta["swa_compact_start_block"] = req_live_start
+            if "live_start_block" in orig_meta:
+                orig_meta["live_start_block"] = max(int(orig_meta["live_start_block"]), req_live_start)
+            new_meta = orig_meta
+        else:
+            phys_lo = 0
+            phys_hi = n_blocks
         if self.swa_tensors is not None:
             swa = self.swa_meta()
             if swa is None:
@@ -277,23 +321,30 @@ class OasisKVSnapshot:
                 )
             lo, hi = req_start - live_start, new_seq_len - live_start
             new_swa = {name: t[:, lo:hi].contiguous().clone() for name, t in self.swa_tensors.items()}
-            new_meta = {"swa": {**swa, "live_start": req_start, "live_end": new_seq_len}}
+            if new_meta is None:
+                new_meta = {}
+            new_meta["swa"] = {**swa, "live_start": req_start, "live_end": new_seq_len}
         new_idx: dict[str, torch.Tensor] = {}
         idx_quant = self.config_sig.get("index_quant", "none")
         for k, v in self.index_tensors.items():
             if k in ("tail_k_min", "tail_k_max"):
                 continue
-            # All per-block index tensors have shape (L, H, nb, ...)
-            new_idx[k] = v[:, :, :n_blocks].contiguous().clone()
-        if idx_quant == "int8":
-            # Derive exact FP32 tail stats for block n_blocks - 1 (Opus HIGH-1 invariant).
+            if k == "qsa_indexer_k":
+                # QSA / sconv_swa indexer tensor has shape (L_idx, n_stored_blocks, H_idx, S, D).
+                new_idx[k] = v[:, phys_lo:phys_hi].contiguous().clone()
+            else:
+                # All per-block index tensors have shape (L, H, nb, ...)
+                new_idx[k] = v[:, :, phys_lo:phys_hi].contiguous().clone()
+        n_phys = phys_hi - phys_lo
+        if idx_quant == "int8" and "k_min" in new_idx and n_phys > 0:
+            # Derive exact FP32 tail stats for last stored block (Opus HIGH-1 invariant).
             new_idx["tail_k_min"] = (
-                new_idx["k_min"][:, :, n_blocks - 1].float()
-                * new_idx["k_min_scale"][:, :, n_blocks - 1].float()
+                new_idx["k_min"][:, :, n_phys - 1].float()
+                * new_idx["k_min_scale"][:, :, n_phys - 1].float()
             ).contiguous()
             new_idx["tail_k_max"] = (
-                new_idx["k_max"][:, :, n_blocks - 1].float()
-                * new_idx["k_max_scale"][:, :, n_blocks - 1].float()
+                new_idx["k_max"][:, :, n_phys - 1].float()
+                * new_idx["k_max_scale"][:, :, n_phys - 1].float()
             ).contiguous()
         new_hashes = self.prefix_hashes[:n_blocks] if self.prefix_hashes is not None else None
         new_key = new_hashes[-1] if new_hashes else self.key
@@ -303,17 +354,25 @@ class OasisKVSnapshot:
             n_blocks=n_blocks,
             config_sig=dict(self.config_sig),
             host_k=(
-                self.host_k[:, :, :n_blocks].contiguous().clone()
+                self.host_k[:, :, phys_lo:phys_hi].contiguous().clone()
                 if self.host_k.ndim >= 3
                 else self.host_k.clone()
             ),
             host_v=(
-                self.host_v[:, :, :n_blocks].contiguous().clone()
+                self.host_v[:, :, phys_lo:phys_hi].contiguous().clone()
                 if self.host_v.ndim >= 3
                 else self.host_v.clone()
             ),
-            host_k_scale=self.host_k_scale[:, :, :n_blocks].contiguous().clone() if self.host_k_scale is not None else None,
-            host_v_scale=self.host_v_scale[:, :, :n_blocks].contiguous().clone() if self.host_v_scale is not None else None,
+            host_k_scale=(
+                self.host_k_scale[:, :, phys_lo:phys_hi].contiguous().clone()
+                if self.host_k_scale is not None
+                else None
+            ),
+            host_v_scale=(
+                self.host_v_scale[:, :, phys_lo:phys_hi].contiguous().clone()
+                if self.host_v_scale is not None
+                else None
+            ),
             index_tensors=new_idx,
             resident_exact=None,
             resident_meta=new_meta,

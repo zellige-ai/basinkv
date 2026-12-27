@@ -96,6 +96,8 @@ _HMA_V2_TAG = "okvp1_hma_v2"  # hybrids containing lossless exact-boundary recur
 _HMA_V3_TAG = "okvp1_hma_v3"  # vLLM 0.35+ hybrids containing QSA compressed indexer / scratch groups
 _RECURRENT_FORMAT_TAG = "okvp1_rec_v1"
 _QSA_INDEXER_FORMAT_TAG = "okvp1_qsa_idx_v1"
+_SCONV_SWA_FORMAT_TAG = "okvp1_sconv_swa_v1"
+_SWA_MANAGER_NAMES = frozenset({"SlidingWindowManager", "SparseSlidingWindowManager"})
 _MAMBA_CACHE_MODES = ("none", "align")
 # deliberate: RAM/NVMe budget split heuristic for recurrent hybrids weighs one recurrent checkpoint
 # against this many tokens of attention KV; tune if checkpoints dominate eviction on long prompts.
@@ -493,6 +495,8 @@ class _KVGroupSpecInfo:
     nvfp4_kv_layout: str | None = None
     nvfp4_v_scale_swizzle: str | None = None
     nvfp4_ckpt_identity: dict[str, Any] | None = None
+    sconv_swa: bool = False
+    manager_cls_name: str = ""
 
 
 @dataclass
@@ -532,6 +536,8 @@ class _KVGroupState:
     nvfp4_kv_layout: str | None = None
     nvfp4_v_scale_swizzle: str | None = None
     nvfp4_ckpt_identity: dict[str, Any] | None = None
+    sconv_swa: bool = False
+    manager_cls_name: str = ""
 
     @property
     def num_indexer_layers(self) -> int:
@@ -743,6 +749,33 @@ def _is_qsa_indexer_spec(spec: Any) -> bool:
     if spec is None or _is_mamba_spec(spec):
         return False
     return _spec_cache_role(spec) == "indexer" and getattr(spec, "head_size_v", None) == 0
+
+
+def _is_sconv_swa_spec(spec: Any, manager_cls_name: str) -> bool:
+    """True for vLLM 0.36+ single-tensor sliding-window short-conv caches (`InklingConvState`).
+
+    Matches `AttentionSpec(..., head_size_v=0, tokens_per_state=1)` managed by
+    `SlidingWindowManager` or `SparseSlidingWindowManager` (non-MLA, non-indexer, non-recurrent).
+    """
+    if spec is None or _is_mamba_spec(spec) or manager_cls_name not in _SWA_MANAGER_NAMES:
+        return False
+    if _is_qsa_indexer_spec(spec):
+        return False
+    cls_low = type(spec).__name__.lower()
+    for kw in _UNSUPPORTED_SPEC_KEYWORDS:
+        if kw in cls_low:
+            return False
+    if (
+        bool(getattr(spec, "use_mla", False))
+        or bool(getattr(spec, "mla", False))
+        or bool(getattr(spec, "is_recurrent", False))
+        or getattr(spec, "state_shape", None) is not None
+        or getattr(spec, "attention_chunk_size", None) is not None
+    ):
+        return False
+    raw_hv = getattr(spec, "head_size_v", None)
+    raw_tps = getattr(spec, "tokens_per_state", 1)
+    return raw_hv == 0 and raw_tps in (None, 1)
 
 
 def _manager_cls_name(grp: Any) -> str:
@@ -1159,7 +1192,7 @@ def _extract_attn_kv_format(
 def _group_requires_hma_path(grp: Any, *, default_block_size: int = 16) -> bool:
     """True when a single `KVCacheGroup` must use the HMA path (QSA indexer, SWA, or no-layer-hook sparse)."""
     mc_name = _manager_cls_name(grp)
-    if mc_name == "SlidingWindowManager":
+    if mc_name in _SWA_MANAGER_NAMES:
         return True
     items, distinct, _ = _group_spec_items(grp, group_idx=0)
     specs = distinct if distinct else [s for _, s in items]
@@ -1404,7 +1437,7 @@ def _classify_kv_cache_spec(
     elif raw_sw is not None:
         sw_val = int(raw_sw)
 
-    is_swa_mgr = manager_cls_name == "SlidingWindowManager"
+    is_swa_mgr = manager_cls_name in _SWA_MANAGER_NAMES
     if is_swa_mgr and manager_params is not None:
         if bool(getattr(manager_params, "bounded_replay", False)) or bool(
             getattr(manager_params, "rebuilt_by_replay", False)
@@ -2063,6 +2096,69 @@ def _extract_hma_group_specs(
             )
             continue
 
+        # Single-tensor sliding-window short-conv groups (vLLM 0.36+ InklingConvState under
+        # `SlidingWindowManager` or `SparseSlidingWindowManager` with `head_size_v=0`, `tokens_per_state=1`).
+        sconv_flags = [_is_sconv_swa_spec(s, mc_name) for s in all_specs]
+        if any(sconv_flags):
+            if not all(sconv_flags):
+                raise ValueError(
+                    f"OasisKVConnector HMA group {g_idx} mixes single-tensor sconv SWA specs with "
+                    "standard K/V specs; this group layout is not supported yet."
+                )
+            if mc_params is not None and (
+                bool(getattr(mc_params, "bounded_replay", False))
+                or bool(getattr(mc_params, "rebuilt_by_replay", False))
+            ):
+                raise ValueError(
+                    f"OasisKVConnector HMA group {g_idx} uses replay-only SlidingWindowManager "
+                    "(bounded_replay/rebuilt_by_replay); this SWA mode is not supported yet."
+                )
+            sconv_geoms = [
+                _extract_qsa_indexer_geom(s, group_idx=g_idx, fallback_block_size=default_block_size)
+                for s in all_specs
+            ]
+            sconv_geom = sconv_geoms[0]
+            for other_sg in sconv_geoms[1:]:
+                if other_sg != sconv_geom:
+                    raise ValueError(
+                        f"OasisKVConnector HMA group {g_idx} has heterogeneous sconv SWA geometry "
+                        f"({sconv_geom!r} != {other_sg!r})."
+                    )
+            raw_sw = getattr(all_specs[0], "sliding_window", None)
+            if raw_sw is None and mc_params is not None:
+                raw_sw = getattr(mc_params, "sliding_window", None)
+            sw_val = int(raw_sw[0]) if isinstance(raw_sw, (tuple, list)) and raw_sw and raw_sw[0] is not None else (
+                int(raw_sw) if raw_sw is not None else None
+            )
+            if sw_val is None or sw_val <= 0:
+                raise ValueError(
+                    f"OasisKVConnector HMA group {g_idx} sconv SWA requires positive sliding_window, got {raw_sw!r}"
+                )
+            sconv_bs = int(getattr(all_specs[0], "block_size", getattr(grp, "block_size", default_block_size)))
+            extra_ret = _extract_spec_extra_retained_tokens(
+                all_specs[0], group_idx=g_idx, manager_params=mc_params
+            )
+            infos.append(
+                _KVGroupSpecInfo(
+                    group_idx=g_idx,
+                    kind="swa",
+                    sliding_window=sw_val,
+                    layer_names=[],
+                    num_layers=0,
+                    num_q_heads=0,
+                    num_kv_heads=0,
+                    head_dim=0,
+                    block_size=sconv_bs,
+                    extra_retained_tokens=extra_ret,
+                    indexer_layer_names=layer_names,
+                    qsa_indexer=sconv_geom,
+                    no_layer_hooks=True,
+                    sconv_swa=True,
+                    manager_cls_name=mc_name,
+                )
+            )
+            continue
+
         # Partition attention vs QSA compressed indexer specs (vLLM 0.35 `FullAttentionManager` can bucket
         # `Qwen4ExpQSA` `AttentionSpec(SPARSE)` and `QSACompressedKeyCache` `MLAAttentionSpec(INDEXER)` together).
         attn_specs = [s for s in all_specs if not _is_qsa_indexer_spec(s)]
@@ -2076,9 +2172,9 @@ def _extract_hma_group_specs(
 
         qsa_idx_geom: _QsaIndexerGeom | None = None
         if idx_specs:
-            if mc_name == "SlidingWindowManager":
+            if mc_name in _SWA_MANAGER_NAMES:
                 raise ValueError(
-                    f"OasisKVConnector HMA group {g_idx} mixes QSA indexer specs with SlidingWindowManager."
+                    f"OasisKVConnector HMA group {g_idx} mixes QSA indexer specs with {mc_name}."
                 )
             idx_geoms = [
                 _extract_qsa_indexer_geom(s, group_idx=g_idx, fallback_block_size=default_block_size)
@@ -2211,8 +2307,17 @@ def _extract_hma_group_specs(
                 nvfp4_kv_layout=nvfp4_kv_layout,
                 nvfp4_v_scale_swizzle=nvfp4_v_scale_swizzle,
                 nvfp4_ckpt_identity=nvfp4_ckpt_identity,
+                manager_cls_name=mc_name,
             )
         )
+    # Inkling-1/2 attention layers (`Inkling2Attention` / `Inkling2AttentionPassCache`) inherit
+    # `AttentionLayerBase` directly without invoking `save_kv_layer` / `wait_for_layer_load`.
+    # When any group is an Inkling `sconv_swa` cache, enable post-forward capture & pre-forward
+    # stream join across all paged groups so zero vLLM fork is required.
+    if any(info.sconv_swa for info in infos):
+        for info in infos:
+            if info.kind in ("full", "swa", "qsa_indexer"):
+                info.no_layer_hooks = True
     return infos, model_id
 
 
@@ -2858,6 +2963,23 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     if hma_tag == _HMA_V3_TAG:
                         entry.append(list(gs.layer_names))
                     return entry
+                if gs.sconv_swa:
+                    qg = gs.qsa_indexer
+                    assert qg is not None
+                    return [
+                        "sconv_swa",
+                        gs.manager_cls_name,
+                        gs.sliding_window,
+                        gs.extra_retained_tokens,
+                        len(gs.indexer_layer_names),
+                        qg.num_kv_heads,
+                        qg.head_size,
+                        qg.states_per_block,
+                        qg.tokens_per_state,
+                        qg.dtype_name,
+                        int(gs.block_size),
+                        list(gs.indexer_layer_names),
+                    ]
                 if gs.kind == "qsa_indexer":
                     qg = gs.qsa_indexer
                     assert qg is not None
@@ -2945,6 +3067,16 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 for gs in group_specs:
                     if gs.kind == "scratch":
                         weights.append(0)
+                    elif gs.sconv_swa and gs.qsa_indexer is not None:
+                        tail_blks = max(
+                            1,
+                            math.ceil(
+                                ((gs.sliding_window or gs.block_size) + gs.extra_retained_tokens)
+                                / max(1, gs.block_size)
+                            )
+                            + 1,
+                        )
+                        weights.append(len(gs.indexer_layer_names) * gs.qsa_indexer.bytes_per_block * tail_blks)
                     elif gs.recurrent is not None:
                         weights.append(gs.num_layers * gs.recurrent.content_size_bytes)
                     else:
@@ -3026,6 +3158,40 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     }
                     if gs.layer_names:
                         g_sig["layer_names"] = list(gs.layer_names)
+                elif gs.sconv_swa:
+                    qg = gs.qsa_indexer
+                    assert qg is not None
+                    g_core_cfg = None
+                    g_block_size = gs.block_size
+                    g_sig = {
+                        "model_id": str(self._model_id),
+                        "byteorder": sys.byteorder,
+                        "vllm_connector": hma_tag,
+                        "sconv_swa_format": _SCONV_SWA_FORMAT_TAG,
+                        "swa_storage_format": "compact_tail_v1",
+                        "manager_cls_name": gs.manager_cls_name,
+                        "tp_rank": self._tp_rank,
+                        "tp_size": self._tp_size,
+                        "pp_rank": self._pp_rank,
+                        "pp_size": self._pp_size,
+                        "hma_group_idx": g_idx,
+                        "hma_num_groups": len(group_specs),
+                        "hma_group_kind": "sconv_swa",
+                        "sliding_window": gs.sliding_window,
+                        "extra_retained_tokens": gs.extra_retained_tokens,
+                        "hma_group_topology": group_topology,
+                        "block_size": g_block_size,
+                        "num_layers": 0,
+                        "sconv_swa_num_layers": len(gs.indexer_layer_names),
+                        "sconv_swa_num_kv_heads": qg.num_kv_heads,
+                        "sconv_swa_head_size": qg.head_size,
+                        "sconv_swa_states_per_block": qg.states_per_block,
+                        "sconv_swa_tokens_per_state": qg.tokens_per_state,
+                        "sconv_swa_dtype": qg.dtype_name,
+                        "sconv_swa_layer_names": list(gs.indexer_layer_names),
+                        "pcie_quant": "none",
+                        "lossless": True,
+                    }
                 elif gs.kind == "qsa_indexer":
                     qg = gs.qsa_indexer
                     assert qg is not None
@@ -3091,6 +3257,8 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     g_sig["hma_num_groups"] = len(group_specs)
                     g_sig["hma_group_kind"] = gs.kind
                     g_sig["sliding_window"] = gs.sliding_window
+                    if gs.kind == "swa":
+                        g_sig["swa_storage_format"] = "compact_tail_v1"
                     if gs.extra_retained_tokens > 0:
                         g_sig["extra_retained_tokens"] = gs.extra_retained_tokens
                     if (
@@ -3217,6 +3385,8 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     nvfp4_kv_layout=gs.nvfp4_kv_layout,
                     nvfp4_v_scale_swizzle=gs.nvfp4_v_scale_swizzle,
                     nvfp4_ckpt_identity=gs.nvfp4_ckpt_identity,
+                    sconv_swa=gs.sconv_swa,
+                    manager_cls_name=gs.manager_cls_name,
                 )
                 g_state.last_nvme_dir_mtime_ns = self._read_group_nvme_dir_mtime_ns(g_state)
                 self._groups.append(g_state)
@@ -5659,13 +5829,40 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                             "was evicted/null in saved snapshot; aborting load."
                         )
 
+        compact_start = 0
+        if isinstance(snap.resident_meta, dict) and "swa_compact_start_block" in snap.resident_meta:
+            raw_cs = snap.resident_meta.get("swa_compact_start_block")
+            if not _is_exact_int(raw_cs) or raw_cs < 0 or raw_cs > snap.n_blocks:
+                raise ValueError(
+                    f"Group {g.group_idx} snapshot has invalid swa_compact_start_block={raw_cs!r} "
+                    f"(n_blocks={snap.n_blocks})"
+                )
+            compact_start = int(raw_cs)
+            if g.kind == "swa":
+                live_start_chk, _, _ = self._extract_swa_meta_from_manifest(
+                    g, snap.resident_meta, snap.n_blocks
+                )
+                if compact_start > live_start_chk:
+                    raise ValueError(
+                        f"SWA group {g.group_idx} snapshot swa_compact_start_block={compact_start} "
+                        f"> live_start_block={live_start_chk}"
+                    )
+        expected_stored_blocks = snap.n_blocks - compact_start
+        if compact_start > 0 and g.num_layers > 0:
+            if snap.host_k.ndim < 3 or int(snap.host_k.shape[2]) != expected_stored_blocks:
+                raise ValueError(
+                    f"SWA group {g.group_idx} compact host_k block dim "
+                    f"{tuple(snap.host_k.shape)} != expected {expected_stored_blocks} "
+                    f"(n_blocks={snap.n_blocks}, compact_start={compact_start})"
+                )
+
         if g.qsa_indexer is not None and g.num_indexer_layers > 0:
             qg = g.qsa_indexer
             qsa_t = snap.index_tensors.get("qsa_indexer")
             expected_qsa_shape = (
                 g.num_indexer_layers,
                 qg.num_kv_heads,
-                snap.n_blocks,
+                expected_stored_blocks,
                 qg.states_per_block,
                 qg.head_size,
             )
@@ -5683,19 +5880,71 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
 
         if snap.n_blocks > matched_blocks:
             orig_meta = snap.resident_meta
-            snap = snap.slice_blocks(matched_blocks)
-            # `slice_blocks()` resets `resident_meta` unless SWA tensors exist; preserve immutable
-            # NVFP4 layout & static scale headers so sub-prefix restores still verify strictly.
-            if g.kv_quant_mode_name == "NVFP4" and isinstance(orig_meta, dict):
-                preserved = {
-                    k: orig_meta[k]
-                    for k in ("nvfp4_layout", "nvfp4_layer_scales")
-                    if k in orig_meta
+            if compact_start > 0:
+                if matched_blocks <= compact_start:
+                    raise ValueError(
+                        f"SWA group {g.group_idx} sub-prefix matched_blocks={matched_blocks} "
+                        f"<= swa_compact_start_block={compact_start}"
+                    )
+                slice_len = matched_blocks - compact_start
+                new_seq_len = matched_blocks * int(snap.config_sig["block_size"])
+                new_idx = {
+                    k: v[:, :, :slice_len].contiguous().clone()
+                    for k, v in snap.index_tensors.items()
+                    if k not in ("tail_k_min", "tail_k_max")
                 }
-                if preserved:
-                    merged_meta = dict(snap.resident_meta) if isinstance(snap.resident_meta, dict) else {}
-                    merged_meta.update(preserved)
-                    snap.resident_meta = merged_meta
+                new_hashes = snap.prefix_hashes[:matched_blocks] if snap.prefix_hashes is not None else None
+                new_key = new_hashes[-1] if new_hashes else snap.key
+                new_meta = dict(orig_meta) if isinstance(orig_meta, dict) else {}
+                if isinstance(new_meta.get("valid_block_mask"), list):
+                    new_meta["valid_block_mask"] = list(new_meta["valid_block_mask"][:matched_blocks])
+                snap = OasisKVSnapshot(
+                    key=new_key,
+                    seq_len=new_seq_len,
+                    n_blocks=matched_blocks,
+                    config_sig=dict(snap.config_sig),
+                    host_k=(
+                        snap.host_k[:, :, :slice_len].contiguous().clone()
+                        if snap.host_k.ndim >= 3
+                        else snap.host_k.clone()
+                    ),
+                    host_v=(
+                        snap.host_v[:, :, :slice_len].contiguous().clone()
+                        if snap.host_v.ndim >= 3
+                        else snap.host_v.clone()
+                    ),
+                    host_k_scale=(
+                        snap.host_k_scale[:, :, :slice_len].contiguous().clone()
+                        if snap.host_k_scale is not None
+                        else None
+                    ),
+                    host_v_scale=(
+                        snap.host_v_scale[:, :, :slice_len].contiguous().clone()
+                        if snap.host_v_scale is not None
+                        else None
+                    ),
+                    index_tensors=new_idx,
+                    resident_exact=None,
+                    resident_meta=new_meta,
+                    recurrent_state=None,
+                    kind="prefix",
+                    prefix_hashes=new_hashes,
+                    swa_tensors=None,
+                )
+            else:
+                snap = snap.slice_blocks(matched_blocks)
+                # `slice_blocks()` resets `resident_meta` unless SWA tensors exist; preserve immutable
+                # NVFP4 layout & static scale headers so sub-prefix restores still verify strictly.
+                if g.kv_quant_mode_name == "NVFP4" and isinstance(orig_meta, dict):
+                    preserved = {
+                        k: orig_meta[k]
+                        for k in ("nvfp4_layout", "nvfp4_layer_scales")
+                        if k in orig_meta
+                    }
+                    if preserved:
+                        merged_meta = dict(snap.resident_meta) if isinstance(snap.resident_meta, dict) else {}
+                        merged_meta.update(preserved)
+                        snap.resident_meta = merged_meta
         return snap
 
     def _resolve_worker_snapshot(self, req_meta: OasisLoadReqMeta) -> OasisKVSnapshot:
@@ -6250,6 +6499,17 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                         dst_blocks.append(dst_blk)
                     if not dst_blocks:
                         continue
+                    compact_start = (
+                        int(snap.resident_meta.get("swa_compact_start_block", 0))
+                        if isinstance(snap.resident_meta, dict)
+                        else 0
+                    )
+                    if compact_start > 0:
+                        if any(i < compact_start for i in src_indices):
+                            raise ValueError(
+                                f"SWA group {g_idx} load requested logical block < swa_compact_start_block={compact_start}"
+                            )
+                        src_indices = [i - compact_start for i in src_indices]
                     blk_t = torch.tensor(dst_blocks, dtype=torch.int64, device=dev)
                     if src_indices == list(range(src_indices[0], src_indices[0] + len(src_indices))):
                         s0, s1 = src_indices[0], src_indices[-1] + 1
@@ -6321,6 +6581,17 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     dst_blocks.append(dst_blk)
                 if not dst_blocks:
                     continue
+                compact_start = (
+                    int(snap.resident_meta.get("swa_compact_start_block", 0))
+                    if isinstance(snap.resident_meta, dict)
+                    else 0
+                )
+                if compact_start > 0:
+                    if any(i < compact_start for i in src_indices):
+                        raise ValueError(
+                            f"SWA indexer group {g_idx} load requested logical block < swa_compact_start_block={compact_start}"
+                        )
+                    src_indices = [i - compact_start for i in src_indices]
                 blk_t = torch.tensor(dst_blocks, dtype=torch.int64, device=dev)
                 if src_indices == list(range(src_indices[0], src_indices[0] + len(src_indices))):
                     s0, s1 = src_indices[0], src_indices[-1] + 1
@@ -6455,6 +6726,10 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 assert req_meta.block_ids_by_group is not None and req_meta.num_blocks_to_save_by_group is not None
                 n_save = req_meta.num_blocks_to_save_by_group[g_idx]
                 blk_ids = req_meta.block_ids_by_group[g_idx][:n_save]
+                if g.kind == "swa":
+                    live_start = _compute_live_start_block([b != 0 for b in blk_ids])
+                    if live_start > 0:
+                        blk_ids = blk_ids[live_start:]
             else:
                 n_save = req_meta.num_blocks_to_save
                 blk_ids = req_meta.block_ids[:n_save]
@@ -6509,6 +6784,10 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             assert req_meta.block_ids_by_group is not None and req_meta.num_blocks_to_save_by_group is not None
             n_save = req_meta.num_blocks_to_save_by_group[g_idx]
             blk_ids = req_meta.block_ids_by_group[g_idx][:n_save]
+            if g.kind == "swa":
+                live_start = _compute_live_start_block([b != 0 for b in blk_ids])
+                if live_start > 0:
+                    blk_ids = blk_ids[live_start:]
             hbsd = _read_qsa_indexer_blocks(kv_layer, blk_ids, g.qsa_indexer, layout)
             staged = self._stage_tensor_d2h(hbsd)
             self._pending_save_indexer_layers.setdefault(req_meta.req_id, {}).setdefault(g_idx, {})[idx_l] = staged
@@ -6731,13 +7010,24 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                         if g.kind == "swa":
                             valid_mask = [b != 0 for b in blks_g]
                             live_start = _compute_live_start_block(valid_mask)
-                            res_meta: dict[str, Any] | None = {
-                                "hma_group_idx": g.group_idx,
-                                "hma_group_kind": "swa",
-                                "live_start_block": live_start,
-                                "has_null_blocks": live_start > 0 or not all(valid_mask),
-                                "valid_block_mask": valid_mask,
-                            }
+                            if live_start > 0:
+                                # Compact live-only SWA tail storage: avoids O(seq_len) zero-block tensors
+                                # and O(seq_len) valid_block_mask JSON arrays at 1M-4M context lengths.
+                                res_meta: dict[str, Any] | None = {
+                                    "hma_group_idx": g.group_idx,
+                                    "hma_group_kind": "sconv_swa" if g.sconv_swa else "swa",
+                                    "live_start_block": live_start,
+                                    "swa_compact_start_block": live_start,
+                                    "has_null_blocks": True,
+                                }
+                            else:
+                                res_meta = {
+                                    "hma_group_idx": g.group_idx,
+                                    "hma_group_kind": "sconv_swa" if g.sconv_swa else "swa",
+                                    "live_start_block": 0,
+                                    "has_null_blocks": not all(valid_mask),
+                                    "valid_block_mask": valid_mask,
+                                }
                         else:
                             res_meta = {
                                 "hma_group_idx": g.group_idx,
